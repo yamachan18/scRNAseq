@@ -1,0 +1,529 @@
+---
+title: "scRNAseq raw data download, import, visualization for 1 sample"
+author: "Kyoko"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Raw data downloaded from "Lymphoma accelerates T cell and tissue aging" (2025) by Hesterberg et al.
+https://pmc.ncbi.nlm.nih.gov/articles/PMC12903672/
+
+scRNAseq: https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE256414
+ATAC-seq: https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE256415
+
+The comparison is between young and aged T cells. There is also ATAC_seq available.
+
+Note that the code used in this analysis is heavily referenced from the Satija Lab's Seurat documentation and Nationwide Children's Hospital's 2026 scRNAseq tutorials: https://github.com/kidcancerlab/NCH_Coder_Upgrade
+
+```{r, message=FALSE, warning=FALSE}
+library(Seurat)
+library(tidyverse)
+library(qs2)
+```
+
+Below code for renaming the files:
+```{r, eval=FALSE}
+list.files("GSE256414_unzip/GSM8098202_Aged-Lymphoma-D12-2-8_S8") %>% sort()
+
+l_dir = list.dirs("GSE256414_unzip")
+l_dir <- l_dir[-1]
+l_dir <- l_dir[-1]
+
+for (i in 1:length(l_dir)){
+  l_files = list.files(l_dir[i])
+  a = lapply(strsplit(l_files, "\\."), '[[', 1) %>% unlist() %>% unique() %>% paste0(., ".")
+  newnames = gsub(a, "", l_files)
+  file.rename(from = file.path(l_dir[i], l_files), 
+              to = file.path(l_dir[i], newnames))
+}
+```
+
+```{r, eval=FALSE}
+S8_data <- Read10X("GSE256414_unzip/GSM8098202_Aged-Lymphoma-D12-2-8_S8")
+```
+
+Standard filters applied when reading in the raw data as a Seurat object.
+min.cells will filter out any genes that are detected in less than 3 cells.
+min.features will filter out cells that have less than 200 features (genes), which could indicate poor quality or dead/dying cells.
+
+```{r, eval=FALSE}
+S8_sobj <- CreateSeuratObject(counts = S8_data, min.cells = 3, min.features = 200)
+```
+
+This is generic for now, but we will rename to be more descriptive.
+
+```{r, eval=FALSE}
+S8_sobj $orig.ident %>% unique()
+```
+
+```{r, eval=FALSE}
+S8_sobj $orig.ident <- "GSM8098202_Aged-Lymphoma-D12-2-8_S8"
+```
+
+```{r, eval=FALSE}
+S8_sobj $orig.ident %>% unique()
+```
+
+```{r, eval=FALSE}
+qs_save(S8_sobj , "workshop_data/S8_sobj.qs2") 
+
+# free up some space
+rm(S8_data, S8_sobj)
+```
+
+
+```{r}
+S8_sobj <- qs_read("workshop_data/S8_sobj.qs2")
+```
+
+
+Normalize the data
+```{r}
+example <- NormalizeData(S8_sobj) # @layers$data
+```
+
+Now try the standard workflow step-by-step
+Pause after each step to explore the object and see what changed (like we did above)
+Where are the results of each step stored?
+What layer was used as input when you ran FindVariableFeatures? Why?
+Can you pull the list of variable genes selected by the algorithm?
+Can you pull the table of UMAP embeddings?
+How many rows are in this data frame?
+```{r}
+example <- ScaleData(example) #@layers$scale.data
+example <- FindVariableFeatures(example) # @meta.data$var.features
+example <- RunPCA(example) #reductions$pca
+example <- FindNeighbors(example, dims = 1:20) # @graphs
+example <- FindClusters(example, resolution = 0.5) #meta.data$seurat_clusters
+example <- RunUMAP(example, dims = 1:20) #
+```
+
+```{r}
+DimPlot(example)
+```
+
+```{r}
+S8_sobj@meta.data %>% head()
+```
+
+^Not much annotation in the metadata here.
+
+# QC and filtering
+
+We can remove low quality or problematic cells before normalization such as empty droplets (few genes), dead/dying cells (high mitochondrial genes), doublets (too many genes). The cutoffs may be set using semi-quantative measures like visual inspection of the spread and outliers. For example, the violin plots may be more helpful than the histograms as we can more clearly see the outliers.  It is best to set a cutoff that removes those one-offs, while preserving things that are biological: if there are expected to be a lot of dead/dying cells due to patients actively receiving an intervention, the cutoffs could be more stringent to capture this information.
+
+We can filter with the subset function in Seurat.
+
+* nFeature_RNA: subsetting the number of features (genes) detected per cell can help remove doublets, or two cells grouped as 1 that have an abnormally high nFeature_RNA value.
+
+* nCount: number of unique molecule identifiers (UMIs) per cell. High nCount_RNA also indicates doublets.
+
+* Mitochondrial genes: Subsetting the data by percent mitochondrial genes helps remove poor quality 
+cells, such as dead cells or cells with a broken membrane, which causes leakage of mitochondrial RNA and therefore have a higher percentage of mitochondrial genes. Typically, 25% and lower is preferred, but it depends on your expectations of the sample and treatments used: for example, if you are doing scRNAseq on a sample with robust therapeutic intervention, one may expect to see cell death, and you wouldn't want to set a stringent cutoff. Human mitochondrial genes are prefixed with "^MT-"; mice with "^mt-" 
+
+There are other patterns one could put, such as ribosomal genes and hemoglobin genes.
+Ribosomal genes: begin with either "RPS" or "RPL". Pattern is "^Rp[sl]".
+Hemoglobin genes: begin with "HBA" or "HBB". Patter is "^Hb[ab]".
+
+
+```{r}
+# add a new column to the metadata with PercentageFeaturesSet
+S8_sobj[["percent.mt"]] <- PercentageFeatureSet(S8_sobj, pattern = "^mt-")
+
+#check the metadata
+colnames(S8_sobj@meta.data)
+```
+
+Visualization to see what filteres need to be applied:
+
+Histograms:
+```{r}
+hist(S8_sobj$nFeature_RNA)
+hist(S8_sobj$nCount_RNA)
+hist(S8_sobj$percent.mt)
+```
+
+Violin plots:
+```{r}
+# visualize the composition or distribution
+# Violin plot to visualize outliers, each dot is a cell
+VlnPlot(S8_sobj,
+        features = c("nFeature_RNA",
+                     "nCount_RNA",
+                     "percent.mt"))
+```
+
+The histogram for nFeature_RNA looks slightly bimodal with a smaller peak around 6000. Maybe get rid of those.
+
+```{r}
+S8_sobj <- subset(S8_sobj, 
+                  subset = nCount_RNA < 50000 & nFeature_RNA < 4000 )
+```
+
+```{r}
+# check that the subsetting was applied:
+VlnPlot(S8_sobj,
+        features = c("nFeature_RNA",
+                     "nCount_RNA",
+                     "percent.mt"))
+```
+
+# Normalization
+
+Each cell captures a different number of transcripts (UMIs) due to biological and technical variation; normalization adjusts for differences in sequencing depth so cells can be compared fairly. Normalization is done at the individual cell level. Common types of normalization include:
+
+* LogNormalize:  Feature counts for each cell are divided by the total counts for that cell and multiplied by the scale.factor. This is then natural-log transformed using log1p. Fudge factor of +1 to avoid zeroes.
+
+* CLR: Applies a centered log ratio transformation
+
+* RC: Relative counts. Feature counts for each cell are divided by the total counts for that cell and multiplied by the scale.factor. No log-transformation is applied. For counts per million (CPM) set scale.factor = 1e6
+
+```{r}
+S8_sobj <- NormalizeData(S8_sobj, normalization.method = "LogNormalize") #scale factor defaulted to 10000
+
+# doublecheck that normalization was applied
+S8_sobj@assays$RNA$data %>% head()
+```
+
+# FindVariableFeatures()
+
+The FindVariableFeatures() function identifies genes that show high cell-to-cell variability relative to their average expression.
+Mean expression vs variance plot: fit a loess regression of variance as a function of mean expression
+Calculate standardized residuals: for each gene, (observed variance – expected variance) / standard deviation of residuals
+
+```{r}
+S8_sobj <- FindVariableFeatures(S8_sobj, selection.method = "vst", nfeatures = 2000)
+```
+
+Let's find the top 10 variable features and visualize them:
+```{r}
+top10 <- head(VariableFeatures(S8_sobj),10)
+Seurat::LabelPoints(plot = VariableFeaturePlot(S8_sobj), points = top10, repel = TRUE) # visualization
+```
+
+# Scale data
+
+Scaling is done for each gene across all cells to have mean 0 and sd 1. This puts all genes on the same scale so highly variable genes don’t dominate downstream analyses.
+
+Pros of using highly variable features to scale:
+* Focuses on informative genes: HVFs are the genes that show the most meaningful variation across cells, likely reflecting true biological differences.
+
+* Faster & less memory-intensive: You're only scaling a subset of the data.
+
+* Reduces noise: Non-variable genes often contribute mostly technical noise.
+
+Cons:
+* You exclude potentially important genes that didn't meet the variance threshold.
+
+Pros of using all genes to scale:
+* Retains all genes: Useful when you need scaled values for genes outside the HVF set (e.g., for scoring gene sets or marker genes not in HVFs).
+* No bias toward only highly variable genes: For analyses like differential expression or custom scoring, this is sometimes better.
+
+Cons:
+* Computationally heavier
+* Noisy genes may dominate
+
+Here we are using highly variably features to scale:
+```{r}
+S8_sobj <- ScaleData(S8_sobj, features = VariableFeatures(S8_sobj))
+
+# double check that scaling was done
+S8_sobj@assays$RNA$scale.data %>% .[1:6]
+```
+
+# PCA
+
+PCA: running UMAP or TSNE directly will take a long time, so we use PCA first and then pick the first several PCs to visualize into a UMAP or TSNE; it is an implied filtering step.
+You can use ElbowPlot to visualize what PCs to subset on. Other visualizations include JackStraw and DimHeatmap.
+
+```{r}
+# PCA
+S8_sobj <- RunPCA(S8_sobj, features = VariableFeatures(object = S8_sobj))
+
+ElbowPlot(S8_sobj, ndims = 50)
+```
+
+^Right around 20, it starts becoming very flat.
+
+
+# Clustering
+Clustering is done with FindNeighbors() and FindClusters().
+FindNeighbors() take the PCs from above (Set the dims using the PC cutoff) to construct a graph based on the euclidean distance from the PCA and finds the similarities between two cells based on overlap of their local neighborhoods. FindClusters() iteratively groups cells together with the ability to set the resolution, or granularity, of the clustering. The higher the resolution, the greater the number of clusters in the output.
+
+```{r}
+S8_sobj <- FindNeighbors(S8_sobj, dims = 1:20)
+
+# resolution is relatively low here at 0.2
+S8_sobj <- FindClusters(S8_sobj, resolution = 0.2)
+```
+
+```{r}
+# For UMAP, use the same dimensions as those in FindNeighbors()
+S8_sobj <- RunUMAP(S8_sobj, dims = 1:20, metric = "euclidean")
+```
+
+```{r}
+DimPlot(S8_sobj, reduction = "umap")
+# Visualize cluster labels on UMAP
+## Note: reduction parameter, if not specified, first searches for umap, then tsne, then pca
+## By default, then, it will select whichever dimensional reduction method is used above,
+## unless both umap and tsne have been generated. 
+DimPlot(S8_sobj, label = TRUE, repel = TRUE)
+```
+
+```{r}
+#run tSNE, a different method of dimensional reduction
+S8_sobj <- RunTSNE(S8_sobj, dims = 1:20, metric = "euclidean")
+```
+
+```{r}
+#### Plot UMAP and tSNE together ####
+DimPlot(S8_sobj, reduction = "umap") + DimPlot(S8_sobj, reduction = "tsne")
+```
+
+```{r}
+# save processed object
+qs_save(S8_sobj, "workshop_data/S8_sobj_processed.qs2") 
+```
+
+# Annotation
+
+Common methods for annotation include marker-based annotation and cell type based annotation.
+
+Marker-based annotation: have to manually define the markers and then manually assign based on interpretations of visualizations.
+
+SingleR is a reference-based tool that automatically labels single-cell RNA sequencing (scRNA-seq) data by comparing the expression profile of individual query cells against pre-annotated reference datasets (like bulk RNA-seq or other single-cell atlases).
+
+
+Here we try marker-based annotation for one gene, Dcn:
+
+```{r}
+# example plot of DotPlot, feature plot and violin plot for 1 marker
+DotPlot(S8_sobj, features = "Dcn", cols = c("blue", "red"))
+```
+
+```{r}
+FeaturePlot(S8_sobj, features = "Dcn") + DimPlot(S8_sobj)
+```
+
+```{r}
+VlnPlot(S8_sobj,  features = "Dcn", group.by = "seurat_clusters") +
+    theme(axis.text.x = element_text(angle = 90)) # makes the gene names 90 degrees
+
+```
+
+Here, we manually create a list of cell types and markers that are highly expressed per cell type.
+According to the manuscript, after spleen harvest, there was an enrichment step before scRNAseq for T cells and NK cells.
+
+CD4+ T cells, CD8+ T cells, NK1.1+ NK cells, B220loFSC-Ahi lymphoma cells, and B220hiFSC-Alo normal B cells.
+
+Ptprc: CD45R aka B220
+Ncr1: NKp46
+CD161: Klrb1c
+
+```{r}
+# Load the reference data
+markers <- list(
+    T_cell = c("Cd3e"), 
+    T_cell_CD4 = c("Cd3e", "Cd4"),
+    T_cell_CD8 = c("Cd3e", "Cd8a"),
+    B_cell = c("Cd19", "Ptprc"),
+    NK_cell = c("Ncr1", "Klrb1c"),
+    Lymphoma = c("Myc")
+)
+
+
+# plot and test one by one
+DotPlot(S8_sobj,
+        features = markers$T_cell_CD8,
+        cols = c("blue", "red"),
+        dot.scale = 8) + theme(axis.text.x = element_text(angle = 90)) +
+
+DotPlot(S8_sobj,
+        features = markers$T_cell_CD4,
+        cols = c("blue", "red"),
+        dot.scale = 8) +
+  theme(axis.text.x = element_text(angle = 90))
+```
+
+^We see that Cluster 3 and 5 contain CD8+ T-cells; Cluster 0 contains CD4+ T-cells.
+
+```{r}
+# plot and test all the markers
+markers_all <- markers %>% unlist() %>% as.character() %>% unique()
+
+marker_dotplot <- DotPlot(S8_sobj,
+            features = markers_all,
+            cols = c("blue", "red"),
+            dot.scale = 8) +
+        theme(axis.text.x = element_text(angle = 90)) # makes the gene names 90 degrees
+marker_dotplot
+```
+
+```{r, eval=FALSE}
+ggsave("markers_dotplot.png",
+        plot = marker_dotplot,
+       width = 12,
+       height = 7,
+       bg = "white")
+```
+
+
+Here, we add the cell type annotation manually based on what we see. We have 12 clusters.
+
+B cells in general: B220+ (Ptprc+), CD3-
+T cells in general: B220- to dim, CD3+
+NK: NK1.1+ (Klrb1c+), B220-, CD3-, NKp46+ (Ncr1+)
+B cell healthy: B220+, CD3-
+B cell lymphoma: B220+, CD3-, Ter119+ (doesn't have it in RNAseq)
+
+0: CD4+ T cells
+3, 5: CD8+ T cells
+8: T cells
+10: NK cells
+
+
+```{r}
+# Add the cell type annotation 
+S8_sobj$cell_type <-  str_replace_all(S8_sobj$seurat_clusters, 
+                c("^0$" = "CD4 T cell",
+                    "^3$" = "CD8 T cell_1",
+                    "^5$" = "CD8 T cell_2",
+                    "^8$" = "T cell",
+                    "^10$" = "NK cell"))
+
+# check the object
+dimplot_annotated <- 
+    DimPlot(S8_sobj,
+            group.by = "cell_type",
+            label = TRUE,
+            repel = TRUE,
+            label.box = T) +
+    NoLegend()
+
+
+dimplot_annotated
+```
+
+```{r, eval=FALSE}
+# save the plot
+ggsave("annotated_celltypes.png",
+       plot = dimplot_annotated,
+       width = 12,
+       height = 7,
+       bg = "white")
+
+```
+
+
+Since the source paper focused on the evaluation of T cells and NK cells, we can subset just these cells and reprocess, then annotate:
+
+
+```{r}
+interested_cells <- c("CD4 T cell", "CD8 T cell_1", "CD8 T cell_2", "T cell", "NK cell")
+
+subset_cells <- subset(S8_sobj, cell_type %in% interested_cells)
+
+subset_cells <- subset_cells %>% NormalizeData() %>% FindVariableFeatures() %>%
+  ScaleData() %>% RunPCA() %>% FindNeighbors() %>%
+  FindClusters() %>% RunUMAP(dims=1:20)
+```
+
+
+```{r}
+DimPlot(subset_cells)
+```
+
+
+```{r}
+# plot and test all the markers
+markers_all <-
+    markers %>%
+    unlist() %>%
+    as.character() %>%
+    unique()
+
+marker_dotplot_sub <-
+    DotPlot(subset_cells,
+            features = markers_all,
+            cols = c("blue", "red"),
+            dot.scale = 8) +
+        theme(axis.text.x = element_text(angle = 90)) # makes the gene names 90 degrees
+
+marker_dotplot_sub
+```
+
+10, 13: NK cells
+8: some other type of NK cell?
+1, 7, 11, 6: CD8+ T cells
+0, 2,3,4, 5, 9: CD4 T cells
+
+
+```{r, eval=FALSE}
+# save the plot
+ggsave("markers_dotplot_TandNKcells.png",
+        plot = marker_dotplot_sub,
+       width = 12,
+       height = 7,
+       bg = "white")
+```
+
+
+```{r}
+# Add the cell type annotation 
+
+subset_cells$cell_type <-  str_replace_all(subset_cells$seurat_clusters, 
+                c("^0$" = "CD4 T cell",
+                  "^2$" = "CD4 T cell1",
+                  "^3$" = "CD4 T cell2",
+                  "^4$" = "CD4 T cell3",
+                  "^5$" = "CD4 T cell4",
+                  "^9$" = "CD4 T cell5",
+
+                  "^1$" = "CD8 T cell",
+                  "^7$" = "CD8 T cell1",
+                  "^11$" = "CD8 T cell2",
+                  "^6$" = "CD8 T cell3",
+
+                  "^8$" = "NK cell",
+                  "^10$" = "NK cell1",
+                  "^13$" = "NK cell2"
+                  ))
+
+
+# check the object
+dimplot_annotated_sub <- 
+    DimPlot(subset_cells,
+            group.by = "cell_type",
+            label = TRUE,
+            repel = TRUE,
+            label.box = T) +
+    NoLegend()
+
+
+dimplot_annotated_sub
+```
+
+
+```{r, eval=FALSE}
+# save the plot
+ggsave("dimplot_annotated_celltypes_TandNK.png",
+       plot = dimplot_annotated_sub,
+       width = 12,
+       height = 7,
+       bg = "white")
+
+
+```
+
+
+Reference-based annotation: SingleR is a reference-based tool that automatically labels single-cell RNA sequencing (scRNA-seq) data by comparing the expression profile of individual query cells against pre-annotated reference datasets (like bulk RNA-seq or other single-cell atlases). Mapquery is another example.
+
+
+
+
+
